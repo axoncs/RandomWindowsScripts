@@ -14,11 +14,12 @@
       4. Registers it:
            HKLM\SOFTWARE\Classes\Installer\Products\<packed>  "Transforms" (REG_EXPAND_SZ)
            HKLM\...\Installer\UserData\S-1-5-18\Products\<packed>\Transforms (path -> cached file)
-      5. Verifies through the Windows Installer API with the UI suppressed (no popup)
+      5. Sets the two keys those properties create, so it works now instead of after the
+         next update (REG_SZ "1", in both the 64-bit and 32-bit registry views):
+           HKLM\SOFTWARE\Adobe\Licensing\UserSpecificLicensing  Enabled = "1"
+           HKLM\SOFTWARE\Adobe\Identity\UserSpecificIdentity    Enabled = "1"
+      6. Verifies through the Windows Installer API with the UI suppressed (no popup)
     Safe to re-run: anything already correct is left alone.
-
-    The properties take effect at the next Acrobat update or repair. The script prints
-    the repair command for the detected product if you want to apply it right away.
 
 .PARAMETER ProductCode
     Optional. Target this product code instead of auto-detecting, e.g.
@@ -26,6 +27,9 @@
 
 .PARAMETER Force
     Replace an existing, different Transforms value (it is backed up first).
+
+.PARAMETER SkipLicensingKeys
+    Don't set the UserSpecificLicensing / UserSpecificIdentity keys (transform only).
 
 .PARAMETER SkipVerify
     Skip the Windows Installer check at the end.
@@ -40,6 +44,7 @@
 param(
     [string]$ProductCode,
     [switch]$Force,
+    [switch]$SkipLicensingKeys,
     [switch]$SkipVerify,
     [string]$BackupPath = (Join-Path $env:ProgramData 'AcrobatTransformFix')
 )
@@ -53,6 +58,7 @@ $OrigPath       = 'C:\Users\LOCALA~1\AppData\Local\Temp\{F8876209-9B20-4CBD-8D06
 $TransformsValue = '|' + $OrigPath     # leading '|' = secure transform, full path
 $PreferredName   = '102e1c.mst'
 $MstSha256       = 'CF045BE08DED25AA9BE4A1BF624E48EEF4BFDEF1383A545BBA19228C5757FADC'
+$LicensingKeys   = 'SOFTWARE\Adobe\Licensing\UserSpecificLicensing', 'SOFTWARE\Adobe\Identity\UserSpecificIdentity'
 $ProductsRoot    = 'SOFTWARE\Classes\Installer\Products'
 $UserDataRoot    = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products'
 $InstallerDir   = Join-Path $env:SystemRoot 'Installer'
@@ -235,11 +241,35 @@ try {
             $prodKey.SetValue('Transforms', $TransformsValue, [Microsoft.Win32.RegistryValueKind]::ExpandString)
             Write-Step 'Set Transforms value on Classes\Installer\Products'
         }
-        Write-Step 'Transform registered - takes effect at the next Acrobat update or repair.' 'Green'
-        Write-Step "To apply now (after hours, Acrobat closed): msiexec /fomus $ProductCode /qn /L*v C:\Temp\AcroRepair.log" 'DarkGray'
+        Write-Step 'Transform registered - Adobe updates will now keep ROAMIDENTITY / ROAMLICENSING.' 'Green'
     }
 
-    # 7. Verify through Windows Installer - UILevel None means no popup to cancel
+    # 7. Licensing / identity keys - what ROAMLICENSING / ROAMIDENTITY create at install.
+    #    Written to both registry views so it covers 64-bit and 32-bit Acrobat.
+    if (-not $SkipLicensingKeys) {
+        $views = @([Microsoft.Win32.RegistryView]::Registry64)
+        if ([Environment]::Is64BitOperatingSystem) { $views += [Microsoft.Win32.RegistryView]::Registry32 }
+        foreach ($view in $views) {
+            $where = if ($view -eq [Microsoft.Win32.RegistryView]::Registry32) { '32-bit view' } else { '64-bit view' }
+            $base  = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                foreach ($sub in $LicensingKeys) {
+                    $k = $base.CreateSubKey($sub)
+                    try {
+                        $v = $k.GetValue('Enabled')
+                        if ($v -is [string] -and $v -eq '1') {
+                            Write-Step "HKLM\$sub Enabled=1 already set ($where)" 'DarkGray'
+                        } else {
+                            $k.SetValue('Enabled', '1', [Microsoft.Win32.RegistryValueKind]::String)
+                            Write-Step "Set HKLM\$sub Enabled=1 ($where)"
+                        }
+                    } finally { $k.Close() }
+                }
+            } finally { $base.Close() }
+        }
+    }
+
+    # 8. Verify through Windows Installer - UILevel None means no popup to cancel
     if (-not $SkipVerify) {
         Write-Step 'Verifying with Windows Installer...'
         $installer = $session = $null

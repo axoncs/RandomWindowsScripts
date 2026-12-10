@@ -9,8 +9,9 @@
       1. NemesIIS (CVE-2026-142748): check; if not patched, install the .NET fix and check again.
       2. IIS2Bleed (CVE-2026-145705): check; if not patched, install the Windows cumulative update and check again.
          Server 2016 and 23H2 aren't affected by IIS2Bleed; the step passes there.
-      3. Reboot: if either fix needs one, restart in 5 minutes (RebootAfter = true) or stop and report
-         WAITING_FOR_REBOOT.
+      3. Reboot: if either fix needs one, restart with a 5-minute warning, or stop and report WAITING_FOR_REBOOT.
+           In a console:          asks at the very start, before anything installs, so you can answer and walk away.
+           As a Datto component:  restarts only with RebootAfter = true.
       4. Machine keys: once both fixes are in effect, the rotation script reports what's on the server.
            In a console:          shows the report and asks before rotating.
            As a Datto component:  rotates only with Apply = true. Otherwise COMPLETE when no machineKey or
@@ -31,8 +32,10 @@
     KEYS_TO_REVIEW      6     both fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
                               if the server faced the internet while unpatched; change the passwords by hand
 
-    Options (Datto RMM component variables, or $env:Name = 'value' before running in a console):
-      RebootAfter = true            restart 5 minutes after an install that needs it (default: don't restart)
+    In a console (irm a.xon.ac/iis2heal | iex) it asks everything it needs; no variables required.
+
+    Options (Datto RMM component variables; in a console they skip the matching question):
+      RebootAfter = true|false      restart 5 minutes after an install that needs it (Datto default: don't restart)
       Apply       = true|false      true: rotate without asking. false: never rotate or ask. Not set: ask in a
                                     console, report only as a Datto component
       KeyMode     = Remove|Replace  passed to the rotation script (default: Remove)
@@ -43,8 +46,10 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.1, 2026-12-10. 1.1: asks before rotating in a console; KEYS_TO_REVIEW only where web.config holds
-    a key or password; step output printed as it runs.
+    Version 1.3, 2026-12-10. 1.3: status line before each step, script output shown live with timings.
+    1.2: in a console, asks at the start whether to restart automatically.
+    1.1: asks before rotating in a console; KEYS_TO_REVIEW only where web.config holds a key or password;
+    step output printed as it runs.
     Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
     Set the Datto component timeout to at least 120 minutes: one run can install both updates.
 #>
@@ -71,37 +76,43 @@ function Test-Interactive {
 }
 
 function Invoke-Step {
-    # Downloads one script, runs it in its own PowerShell process, returns its RESULT status and output
-    param([string]$Name, [string]$PsExe, [string]$WorkDir)
+    # Downloads one script, runs it in its own PowerShell process with its output shown live,
+    # and returns its RESULT status and output
+    param([string]$Name, [string]$PsExe, [string]$WorkDir, [string]$Status)
     $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar on
+    Write-Host ''
+    Write-Host ('[{0:HH:mm}] {1}' -f (Get-Date), $Status)
     $file = Join-Path $WorkDir "$Name.ps1"
     $step = [pscustomobject]@{ Name = $Name; Status = 'ERROR'; Code = 4; Line = ''; Output = '' }
     try {
         Invoke-WebRequest -Uri $Urls[$Name] -OutFile $file -UseBasicParsing -ErrorAction Stop
     } catch {
         $step.Output = "Download of $($Urls[$Name]) failed: $($_.Exception.Message)"
+        Write-Host "    $($step.Output)"
         return $step
     }
     if ((Get-Content -LiteralPath $file -Raw) -notmatch 'RESULT:') {
         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
         $step.Output = "$($Urls[$Name]) did not return one of the scripts (check the short link)."
+        Write-Host "    $($step.Output)"
         return $step
     }
-    $out = & $PsExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file | Out-String
+    $lines = New-Object System.Collections.Generic.List[string]
+    $t0    = Get-Date
+    & $PsExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file | ForEach-Object {
+        $l = [string]$_
+        $lines.Add($l)
+        Write-Host "    $l"
+    }
     $step.Code = $LASTEXITCODE
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-    $step.Output = $out.TrimEnd()
+    $out = ($lines -join "`n").TrimEnd()
+    $step.Output = $out
     $m = [regex]::Match($out, 'RESULT:\s*([A-Z_]+)[^\r\n]*')
     if ($m.Success) { $step.Status = $m.Groups[1].Value; $step.Line = $m.Value.Trim() }
-    else            { $step.Status = 'ERROR'; $step.Output += "`n(no RESULT line in the output)" }
+    else            { $step.Status = 'ERROR'; Write-Host '    (no RESULT line in the output)' }
+    Write-Host ('[{0:HH:mm}] {1}: {2} after {3:N0} min (exit {4})' -f (Get-Date), $Name, $step.Status, ((Get-Date) - $t0).TotalMinutes, $step.Code)
     $step
-}
-
-function Show-Step {
-    param($Step)
-    Write-Output ''
-    Write-Output ('===== {0} (exit {1}) =====' -f $Step.Name, $Step.Code)
-    Write-Output $Step.Output
 }
 
 # Scripts run as their own 64-bit process, so their exit codes and $PSCommandPath work
@@ -116,6 +127,14 @@ $wantReboot = Test-Truthy $env:RebootAfter
 $udfSlot    = $env:ResultUDF
 $ask        = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
 $savedEnv   = @{ RebootAfter = $env:RebootAfter; ResultUDF = $env:ResultUDF; Apply = $env:Apply }
+
+# Ask up front, before anything long runs, so whoever started it can walk away
+if ([string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Interactive)) {
+    $answer     = Read-Host "If an update needs a restart, restart $env:COMPUTERNAME automatically (5-minute warning to signed-in users)? [y/N]"
+    $wantReboot = $answer -match '^\s*(y|yes)\s*$'
+    if ($wantReboot) { Write-Output 'OK: will restart automatically if needed. Run this again after the restart for the key check.' }
+    else             { Write-Output 'OK: no automatic restart. If one is needed, restart by hand and run this again.' }
+}
 Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
 
 $state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Keys = '-' }
@@ -126,30 +145,30 @@ $needReboot = $false
 try {
     do {
         # ---- 1. NemesIIS ----
-        $s = Invoke-Step 'CheckNemesIIS' $psExe $work; Show-Step $s; $state.NemesIIS = $s.Status
+        $s = Invoke-Step 'CheckNemesIIS' $psExe $work 'Checking the NemesIIS fix (.NET update)...'; $state.NemesIIS = $s.Status
         if ($s.Status -eq 'OUT_OF_SCOPE') { $final = 'OUT_OF_SCOPE'; $detail = 'not Windows Server 2016-2025'; break }
         if ($s.Status -eq 'REVIEW')       { $final = 'NEEDS_REVIEW'; $detail = 'NemesIIS check says REVIEW'; break }
         if ($s.Status -eq 'ERROR')        { $final = 'ERROR'; $detail = 'NemesIIS check could not run'; break }
         if ($s.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
         if ($s.Status -eq 'NOT_PATCHED') {
-            $f = Invoke-Step 'FixNemesIIS' $psExe $work; Show-Step $f; $state.NemesIIS = "fix $($f.Status)"
+            $f = Invoke-Step 'FixNemesIIS' $psExe $work 'Installing the NemesIIS fix (.NET update): usually a few minutes, up to 90 on Server 2016...'; $state.NemesIIS = "fix $($f.Status)"
             if ($f.Status -in 'FAILED', 'ERROR') { $final = 'FAILED'; $detail = "NemesIIS fix $($f.Status)"; break }
             if ($f.Status -eq 'REBOOT_REQUIRED') { $needReboot = $true }
             else {
-                $s = Invoke-Step 'CheckNemesIIS' $psExe $work; Show-Step $s; $state.NemesIIS = $s.Status
+                $s = Invoke-Step 'CheckNemesIIS' $psExe $work 'Checking the NemesIIS fix (.NET update)...'; $state.NemesIIS = $s.Status
                 if ($s.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
                 elseif ($s.Status -ne 'PATCHED') { $final = 'NEEDS_REVIEW'; $detail = "NemesIIS still $($s.Status) after the fix"; break }
             }
         }
 
         # ---- 2. IIS2Bleed ----
-        $b = Invoke-Step 'CheckBleed' $psExe $work; Show-Step $b; $state.IIS2Bleed = $b.Status
+        $b = Invoke-Step 'CheckBleed' $psExe $work 'Checking the IIS2Bleed fix (December Windows update)...'; $state.IIS2Bleed = $b.Status
         $bleedApplies = $b.Status -ne 'OUT_OF_SCOPE'
         if ($b.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'IIS2Bleed check says REVIEW'; break }
         if ($b.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'IIS2Bleed check could not run'; break }
         if ($b.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
         if ($b.Status -eq 'NOT_PATCHED') {
-            $f = Invoke-Step 'FixBleed' $psExe $work; Show-Step $f; $state.IIS2Bleed = "fix $($f.Status)"
+            $f = Invoke-Step 'FixBleed' $psExe $work 'Installing the IIS2Bleed fix (December Windows cumulative update): download, then 30-60 minutes to install...'; $state.IIS2Bleed = "fix $($f.Status)"
             if ($f.Status -in 'FAILED', 'ERROR') {
                 # With a restart already pending (e.g. from the .NET fix), retry after the restart before calling it failed
                 if ($needReboot) { $state.IIS2Bleed = "fix $($f.Status), retry after restart" }
@@ -157,7 +176,7 @@ try {
             }
             elseif ($f.Status -eq 'REBOOT_REQUIRED') { $needReboot = $true }
             else {
-                $b = Invoke-Step 'CheckBleed' $psExe $work; Show-Step $b; $state.IIS2Bleed = $b.Status
+                $b = Invoke-Step 'CheckBleed' $psExe $work 'Checking the IIS2Bleed fix (December Windows update)...'; $state.IIS2Bleed = $b.Status
                 if ($b.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
                 elseif ($b.Status -ne 'PATCHED') { $final = 'NEEDS_REVIEW'; $detail = "IIS2Bleed still $($b.Status) after the fix"; break }
             }
@@ -171,7 +190,7 @@ try {
                 if ($LASTEXITCODE -eq 0) { $detail = 'restart scheduled in 5 minutes (cancel: shutdown /a); run this again after it is back' }
                 else                     { $detail = "a restart is needed; shutdown.exe returned $LASTEXITCODE (one may already be scheduled)" }
             } else {
-                $detail = 'restart the server, then run this again (or set RebootAfter = true)'
+                $detail = 'restart the server, then run this again'
             }
             break
         }
@@ -182,7 +201,7 @@ try {
             $detail = "NemesIIS fix in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
             break
         }
-        $k = Invoke-Step 'RotateKeys' $psExe $work; Show-Step $k; $state.Keys = $k.Status
+        $k = Invoke-Step 'RotateKeys' $psExe $work 'Checking ASP.NET machine keys...'; $state.Keys = $k.Status
 
         if ($k.Status -eq 'REPORT_ONLY') {
             $keys  = [int]([regex]::Match($k.Line, 'explicit keys in (\d+)').Groups[1].Value)
@@ -197,7 +216,7 @@ try {
                 $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
                 if ($answer -match '^\s*(y|yes)\s*$') {
                     $env:Apply = 'true'
-                    $k = Invoke-Step 'RotateKeys' $psExe $work; Show-Step $k; $state.Keys = $k.Status
+                    $k = Invoke-Step 'RotateKeys' $psExe $work 'Rotating ASP.NET machine keys (IIS restarts for a few seconds)...'; $state.Keys = $k.Status
                 } else {
                     $state.Keys = 'not rotated (declined)'
                     $final  = 'COMPLETE'

@@ -1,0 +1,474 @@
+<#
+.SYNOPSIS
+    Rotates ASP.NET machine keys on an IIS server once the IIS2Bleed fix (CVE-2026-145705) is in effect.
+
+.DESCRIPTION
+    IIS2Bleed can leak web.config, including the machineKey, and patching doesn't invalidate a key that already
+    leaked.
+
+    Asks before changing anything. Run in a console (irm ... | iex, ScreenConnect backstage), it shows what it
+    found and asks "Rotate ... now? [y/N]". As a Datto component (no one to answer) it only reports, unless the
+    component variable Apply = true. Apply = false never asks and never changes anything.
+
+    Who needs it: IIS2Bleed's published attack reads web.config, so the servers at risk are the ones that faced
+    the internet before they were patched AND have a machineKey (or passwords) written into web.config. A server
+    where attacker code actually ran (e.g. NemesIIS) needs everything rotated, auto-generated keys included,
+    because code running as the app pool can read its own keys.
+
+    When it rotates:
+      1. Refuses unless the IIS2Bleed fix is in effect (OS build at or above the fixed build, no reboot pending).
+         Install the fix and reboot first: a key rotated while the leak is open can be read again.
+      2. Backs up each config file it changes to %windir%\Temp\IISKeyRotate\<date-time>
+         (Administrators and SYSTEM only). The backups hold the old keys, for rollback.
+      3. Keys written into web.config (site, application and machine-wide files):
+           KeyMode = Remove (default)  sets validationKey and decryptionKey to AutoGenerate,IsolateApps, so the
+                                       server makes its own keys and none are stored in web.config
+           KeyMode = Replace           writes new random keys. Files that shared a key get the same new key.
+                                       Use this if an app needs a fixed key. Web farms need the SAME key on every
+                                       server, which this script can't do: set those by hand.
+      4. Stops IIS, deletes the auto-generated keys of every application pool account (HKLM AutoGenKeys and the
+         account's own profile, .NET 2.0 and 4.x, 32- and 64-bit), starts IIS. ASP.NET makes new keys on the
+         next request. IIS is down for a few seconds.
+      5. Records the rotation in HKLM\SOFTWARE\Axon\IISKeyRotate, so a later run doesn't rotate again.
+
+    Never prints key values. Lists connection strings that contain a password but doesn't change them: change
+    each password on the database side and in web.config together.
+
+    Side effects: everyone signed in to these sites is signed out (cookies and ViewState signed with the old key
+    stop validating). Data an app encrypted with the machine key may become unreadable: check with the vendor
+    first. Refuses to run on SharePoint servers, which have their own rotation procedure.
+
+    Result         Exit  Meaning
+    DONE           0     keys rotated on this run
+    ALREADY_DONE   0     rotated on an earlier run (Force = true rotates again)
+    FAILED         1     rotation started but a step failed; IIS is started again either way
+    BLOCKED        2     IIS2Bleed fix not in effect yet, or a reboot is pending
+    OUT_OF_SCOPE   3     not Windows Server, IIS not installed, SharePoint, or a Windows version IIS2Bleed
+                         doesn't affect (Server 2016, 23H2; Force = true rotates anyway)
+    ERROR          4     could not run
+    REPORT_ONLY    6     shows what would change; set Apply = true to rotate
+
+    Options (Datto RMM component variables, or $env:Name = 'value' before running in a console):
+      Apply     = true|false      true: rotate without asking. false: report only. Not set: ask in a console,
+                                  report only as a Datto component
+      KeyMode   = Remove|Replace  what to do with keys written into web.config (default: Remove)
+      Force     = true            rotate again after an earlier rotation, or on Server 2016/23H2
+      ResultUDF = 1..30           also write the result line to that Datto RMM UDF
+
+.NOTES
+    Version 1.1, 2026-12-10. 1.1: asks before rotating when run in a console; the report counts keys and
+    passwords found in web.config. Pairs with Verify-/Remediate-CVE-2026-145705.ps1 1.0.
+    Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
+#>
+
+function Get-RegValue {
+    param([string]$Path, [string]$Name)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    $key  = $base.OpenSubKey($Path)
+    if ($null -eq $key) { return $null }
+    try { $key.GetValue($Name) } finally { $key.Close() }
+}
+
+function Test-RegKey {
+    param([string]$Path)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    $key  = $base.OpenSubKey($Path)
+    if ($null -eq $key) { return $false }
+    $key.Close()
+    $true
+}
+
+function Test-KBListed {
+    param([string]$KB)
+    [bool](Get-CimInstance -ClassName Win32_QuickFixEngineering -Filter "HotFixID='$KB'" -ErrorAction SilentlyContinue)
+}
+
+function Test-Truthy { param($Value) [string]$Value -match '^(1|true|yes)$' }
+
+function Get-PatchGate {
+    # Is the IIS2Bleed fix in effect? Same fixed builds as Verify-CVE-2026-145705.ps1.
+    $cv    = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [int](Get-RegValue $cv 'CurrentBuildNumber')
+    $ubr   = [int](Get-RegValue $cv 'UBR')
+    $fix   = @{
+        17763 = @{ UBR = 9623 }
+        20348 = @{ UBR = 6016 }
+        26100 = @{ UBR = 34029; Hotpatch = 'KB5134633' }
+    }
+    $reboot = (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+              (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    if (-not $fix.ContainsKey($build)) {
+        return [pscustomobject]@{ Covered = $false; Ok = $false; Reboot = $reboot; Text = "build $build.$ubr" }
+    }
+    $f       = $fix[$build]
+    $patched = ($ubr -ge $f.UBR) -or ([bool]$f.Hotpatch -and (Test-KBListed $f.Hotpatch))
+    [pscustomobject]@{
+        Covered = $true
+        Ok      = $patched -and -not $reboot
+        Reboot  = $reboot
+        Text    = "build $build.$ubr (fix $build.$($f.UBR))"
+    }
+}
+
+function Read-Xml {
+    param([string]$Path)
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.PreserveWhitespace = $true
+    $doc.Load($Path)
+    , $doc   # the comma stops PowerShell unrolling the document into its child nodes
+}
+
+function Get-ConfigFile {
+    # web.config of every IIS site, application and virtual directory, plus the machine-wide web.config files
+    param([xml]$Ahc)
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($vd in $Ahc.SelectNodes('//sites/site/application/virtualDirectory')) {
+        $pp = $vd.GetAttribute('physicalPath')
+        if (-not $pp) { continue }
+        $wc = Join-Path ([Environment]::ExpandEnvironmentVariables($pp)) 'web.config'
+        if (-not $files.Contains($wc)) { $files.Add($wc) }
+    }
+    $fw = "$env:windir\Microsoft.NET"
+    foreach ($f in "$fw\Framework64\v4.0.30319\Config\web.config", "$fw\Framework\v4.0.30319\Config\web.config",
+                   "$fw\Framework64\v2.0.50727\CONFIG\web.config", "$fw\Framework\v2.0.50727\CONFIG\web.config") {
+        if (-not $files.Contains($f)) { $files.Add($f) }
+    }
+    $files | Where-Object { Test-Path -LiteralPath $_ }
+}
+
+function Get-KeyInventory {
+    # One row per finding. Never reads out key or password values.
+    param([string[]]$Files)
+    foreach ($f in $Files) {
+        try { $doc = Read-Xml $f }
+        catch { [pscustomobject]@{ File = $f; Kind = 'unreadable'; Detail = 'could not read or parse; check by hand' }; continue }
+
+        foreach ($mk in $doc.SelectNodes("//*[local-name()='machineKey']")) {
+            $v = $mk.GetAttribute('validationKey')
+            $d = $mk.GetAttribute('decryptionKey')
+            if ($mk.GetAttribute('configProtectionProvider')) {
+                [pscustomobject]@{ File = $f; Kind = 'encrypted'; Detail = 'encrypted machineKey section; rotate by hand' }
+            } elseif (($v -and $v -notlike 'AutoGenerate*') -or ($d -and $d -notlike 'AutoGenerate*')) {
+                [pscustomobject]@{ File = $f; Kind = 'explicit'; Detail = 'machineKey written into the file' }
+            }
+        }
+        foreach ($cs in $doc.SelectNodes("//*[local-name()='connectionStrings']")) {
+            if ($cs.GetAttribute('configProtectionProvider')) {
+                [pscustomobject]@{ File = $f; Kind = 'password'; Detail = 'encrypted connectionStrings section; check for passwords by hand' }
+                continue
+            }
+            foreach ($add in $cs.SelectNodes("*[local-name()='add']")) {
+                if ($add.GetAttribute('connectionString') -match '(?i)(^|;)\s*(password|pwd)\s*=') {
+                    [pscustomobject]@{ File = $f; Kind = 'password'; Detail = "connection string '$($add.GetAttribute('name'))' contains a password" }
+                }
+            }
+        }
+    }
+}
+
+function Get-AppPoolAccount {
+    # Application pools and the SID of the account each one runs as
+    param([xml]$Ahc)
+    $defType = 'ApplicationPoolIdentity'
+    $defUser = $null
+    $def = $Ahc.SelectSingleNode('//applicationPools/applicationPoolDefaults/processModel')
+    if ($def) {
+        if ($def.GetAttribute('identityType')) { $defType = $def.GetAttribute('identityType') }
+        $defUser = $def.GetAttribute('userName')
+    }
+    foreach ($p in $Ahc.SelectNodes('//applicationPools/add')) {
+        $name = $p.GetAttribute('name')
+        $pm   = $p.SelectSingleNode('processModel')
+        $type = $defType
+        $user = $defUser
+        if ($pm -and $pm.GetAttribute('identityType')) { $type = $pm.GetAttribute('identityType') }
+        if ($pm -and $pm.GetAttribute('userName'))     { $user = $pm.GetAttribute('userName') }
+        $sid = $null
+        try {
+            switch ($type) {
+                'LocalSystem'    { $sid = 'S-1-5-18' }
+                'LocalService'   { $sid = 'S-1-5-19' }
+                'NetworkService' { $sid = 'S-1-5-20' }
+                'SpecificUser'   { $acct = $user }
+                default          { $acct = "IIS APPPOOL\$name" }
+            }
+            if (-not $sid) {
+                $sid = (New-Object System.Security.Principal.NTAccount $acct).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            }
+        } catch { $sid = $null }
+        [pscustomobject]@{ Pool = $name; Identity = $type; Sid = $sid; KeysFound = 0; Cleared = '' }
+    }
+}
+
+function Invoke-AutoGenValue {
+    # Counts, or with -Delete removes, the AutoGenKey* values under one registry key
+    param([Microsoft.Win32.RegistryKey]$Root, [string]$SubKey, [switch]$Delete)
+    $k = $Root.OpenSubKey($SubKey, [bool]$Delete)
+    if ($null -eq $k) { return 0 }
+    try {
+        $names = @($k.GetValueNames() | Where-Object { $_ -like 'AutoGenKey*' })
+        if ($Delete) { foreach ($v in $names) { $k.DeleteValue($v) } }
+        $names.Count
+    } finally { $k.Close() }
+}
+
+function Invoke-AutoGenKey {
+    # Counts, or with -Delete removes, the auto-generated machine keys stored for one account SID.
+    # With -Delete, an unloaded profile hive is loaded from disk so its stored key isn't reused later.
+    param([string]$Sid, [string]$SysDir, [switch]$Delete)
+    $n = 0
+    $versions = '4.0.30319.0', '2.0.50727.0'
+    foreach ($view in 'Registry64', 'Registry32') {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+        foreach ($ver in $versions) { $n += Invoke-AutoGenValue $hklm "SOFTWARE\Microsoft\ASP.NET\$ver\AutoGenKeys\$Sid" -Delete:$Delete }
+    }
+
+    $hku    = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Registry64')
+    $root   = $null
+    $loaded = $null
+    $probe  = $hku.OpenSubKey($Sid)
+    if ($probe) {
+        $probe.Close()
+        $root = $Sid
+    } elseif ($Delete) {
+        $prof = Get-RegValue "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid" 'ProfileImagePath'
+        if ($prof) {
+            $hive = Join-Path ([Environment]::ExpandEnvironmentVariables($prof)) 'NTUSER.DAT'
+            if (Test-Path -LiteralPath $hive) {
+                $tmp = 'IISKeyRotate_' + ($Sid -replace '-', '_')
+                $p = Start-Process -FilePath "$SysDir\reg.exe" -ArgumentList "load `"HKU\$tmp`" `"$hive`"" -Wait -PassThru -WindowStyle Hidden
+                if ($p.ExitCode -eq 0) { $root = $tmp; $loaded = $tmp }
+            }
+        }
+    }
+
+    if ($root) {
+        try {
+            foreach ($ver in $versions) {
+                foreach ($sw in 'Software', 'Software\WOW6432Node') {
+                    $n += Invoke-AutoGenValue $hku "$root\$sw\Microsoft\ASP.NET\$ver" -Delete:$Delete
+                }
+            }
+        } finally {
+            if ($loaded) {
+                [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+                foreach ($i in 1..3) {
+                    $p = Start-Process -FilePath "$SysDir\reg.exe" -ArgumentList "unload `"HKU\$loaded`"" -Wait -PassThru -WindowStyle Hidden
+                    if ($p.ExitCode -eq 0) { break }
+                    Start-Sleep -Seconds 2
+                }
+            }
+        }
+    }
+    $n
+}
+
+function New-HexKey {
+    param([int]$Bytes)
+    $b   = New-Object byte[] $Bytes
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+    -join ($b | ForEach-Object { $_.ToString('X2') })
+}
+
+function Invoke-Rotation {
+    param([switch]$Apply)
+    $ErrorActionPreference = 'Stop'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $sysDir = "$env:windir\Sysnative" }
+    else                                                                              { $sysDir = "$env:windir\System32" }
+
+    $force   = Test-Truthy $env:Force
+    $keyMode = if ($env:KeyMode -match '^\s*replace\s*$') { 'Replace' } else { 'Remove' }
+
+    $r = [pscustomobject]@{ Status = ''; Detail = ''; Gate = ''; KeyMode = $keyMode; Items = @(); Pools = @(); Backup = $null }
+
+    if ((Get-RegValue 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'InstallationType') -notlike 'Server*') {
+        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = 'not Windows Server'; return $r
+    }
+    if (-not (Get-Service -Name W3SVC -ErrorAction SilentlyContinue)) {
+        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = 'IIS is not installed; nothing to rotate'; return $r
+    }
+    if (Get-Service -Name SPTimerV4 -ErrorAction SilentlyContinue) {
+        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = "SharePoint server: use SharePoint's own machine key rotation"; return $r
+    }
+
+    $gate   = Get-PatchGate
+    $r.Gate = $gate.Text
+    if (-not $gate.Covered -and -not $force) {
+        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = "IIS2Bleed doesn't affect this Windows version; Force = true rotates anyway"; return $r
+    }
+
+    [xml]$ahc = Get-Content -LiteralPath "$sysDir\inetsrv\config\applicationHost.config" -Raw
+    $r.Items  = @(Get-KeyInventory -Files @(Get-ConfigFile $ahc))
+    $r.Pools  = @(Get-AppPoolAccount $ahc)
+    foreach ($p in $r.Pools) {
+        if (-not $p.Sid) { $p.KeysFound = 'account not found'; continue }
+        try   { $p.KeysFound = Invoke-AutoGenKey -Sid $p.Sid -SysDir $sysDir }
+        catch { $p.KeysFound = 'could not read' }
+    }
+
+    $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | Select-Object -ExpandProperty File -Unique)
+    $marker        = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotatedAt'
+
+    if ($marker -and -not $force) {
+        $r.Status = 'ALREADY_DONE'; $r.Detail = "keys rotated $marker; Force = true rotates again"; return $r
+    }
+    if ($gate.Covered -and -not $gate.Ok) {
+        $r.Status = 'BLOCKED'
+        $r.Detail = $(if ($gate.Reboot) { 'a reboot is pending; reboot, check, then rotate' } else { 'IIS2Bleed fix not installed yet; patch and reboot first' })
+        return $r
+    }
+    if (-not $Apply) {
+        # The wrapper reads these two counts: keys or passwords in web.config are what IIS2Bleed can expose
+        $passCount = @($r.Items | Where-Object { $_.Kind -eq 'password' }).Count
+        $r.Status  = 'REPORT_ONLY'
+        $r.Detail  = 'explicit keys in {0} file(s), passwords in {1} connection string(s), {2} app pool(s); not rotated' -f $explicitFiles.Count, $passCount, $r.Pools.Count
+        return $r
+    }
+
+    # ---- rotate ----
+    $r.Backup = Join-Path $env:windir ('Temp\IISKeyRotate\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Path $r.Backup -Force | Out-Null
+    $null = Start-Process -FilePath "$sysDir\icacls.exe" -ArgumentList "`"$($r.Backup)`" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F" -Wait -PassThru -WindowStyle Hidden
+
+    $newKeys = @{}   # old key pair -> new pair, so files that shared a key keep sharing one
+    $stopped = $false
+    $problem = $null
+    try {
+        foreach ($f in $explicitFiles) {
+            Copy-Item -LiteralPath $f -Destination (Join-Path $r.Backup ($f -replace '[:\\/]', '_')) -Force
+            $doc = Read-Xml $f
+            foreach ($mk in $doc.SelectNodes("//*[local-name()='machineKey']")) {
+                if ($mk.GetAttribute('configProtectionProvider')) { continue }
+                $v = $mk.GetAttribute('validationKey')
+                $d = $mk.GetAttribute('decryptionKey')
+                $vSet = $v -and $v -notlike 'AutoGenerate*'
+                $dSet = $d -and $d -notlike 'AutoGenerate*'
+                if (-not ($vSet -or $dSet)) { continue }
+                if ($keyMode -eq 'Remove') {
+                    if ($vSet) { $mk.SetAttribute('validationKey', 'AutoGenerate,IsolateApps') }
+                    if ($dSet) { $mk.SetAttribute('decryptionKey', 'AutoGenerate,IsolateApps') }
+                } else {
+                    $tag = "$v|$d"
+                    if (-not $newKeys.ContainsKey($tag)) {
+                        $dBytes = switch -Regex ($mk.GetAttribute('decryption')) { '^\s*3DES\s*$' { 24 } '^\s*DES\s*$' { 8 } default { 32 } }
+                        $newKeys[$tag] = @{ V = New-HexKey 64; D = New-HexKey $dBytes }
+                    }
+                    if ($vSet) { $mk.SetAttribute('validationKey', $newKeys[$tag].V) }
+                    if ($dSet) { $mk.SetAttribute('decryptionKey', $newKeys[$tag].D) }
+                }
+            }
+            $doc.Save($f)
+            foreach ($i in $r.Items) { if ($i.File -eq $f -and $i.Kind -eq 'explicit') { $i.Detail = "machineKey written into the file: $(if ($keyMode -eq 'Remove') { 'now auto-generated' } else { 'replaced' })" } }
+        }
+
+        $p = Start-Process -FilePath "$sysDir\iisreset.exe" -ArgumentList '/stop' -Wait -PassThru -WindowStyle Hidden
+        if ($p.ExitCode -ne 0) { throw "iisreset /stop failed (exit $($p.ExitCode))" }
+        $stopped = $true
+
+        foreach ($pool in $r.Pools) {
+            if (-not $pool.Sid) { $pool.Cleared = 'account not found'; $problem = 'one or more app pool accounts could not be resolved'; continue }
+            try   { $null = Invoke-AutoGenKey -Sid $pool.Sid -SysDir $sysDir -Delete; $pool.Cleared = 'yes' }
+            catch { $pool.Cleared = "FAILED: $($_.Exception.Message)"; $problem = 'could not clear every auto-generated key' }
+        }
+    } catch {
+        $problem = $_.Exception.Message
+    } finally {
+        if ($stopped) {
+            $p = Start-Process -FilePath "$sysDir\iisreset.exe" -ArgumentList '/start' -Wait -PassThru -WindowStyle Hidden
+            if ($p.ExitCode -ne 0) { $problem = "IIS did not start again (iisreset /start exit $($p.ExitCode)); start it by hand" }
+        }
+    }
+
+    if ($problem) {
+        $r.Status = 'FAILED'; $r.Detail = $problem
+    } else {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+        $key  = $base.CreateSubKey('SOFTWARE\Axon\IISKeyRotate')
+        $key.SetValue('RotatedAt', (Get-Date -Format 'yyyy-MM-dd HH:mm'), [Microsoft.Win32.RegistryValueKind]::String)
+        $key.SetValue('KeyMode', $keyMode, [Microsoft.Win32.RegistryValueKind]::String)
+        $key.Close()
+        $r.Status = 'DONE'
+        $r.Detail = '{0} config file(s) changed ({1}), auto-generated keys cleared for {2} app pool(s); users must sign in again' -f $explicitFiles.Count, $keyMode, $r.Pools.Count
+    }
+    $r
+}
+
+# ---------------- main ----------------
+function Test-Interactive {
+    # True only where someone can answer: not a Datto component (SYSTEM service) and not a -NonInteractive run
+    if (-not [Environment]::UserInteractive) { return $false }
+    if ($Host.Name -notin 'ConsoleHost', 'Windows PowerShell ISE Host') { return $false }
+    foreach ($a in [Environment]::GetCommandLineArgs()) { if ($a -match '^-noni') { return $false } }
+    $true
+}
+
+function Get-ResultLine {
+    param($Res)
+    'RESULT: {0} | Host: {1} | {2} | key mode {3} | {4}' -f $Res.Status, $env:COMPUTERNAME, $(if ($Res.Gate) { $Res.Gate } else { 'n/a' }), $Res.KeyMode, $Res.Detail
+}
+
+function Show-Result {
+    param($Res, [string]$Line)
+    Write-Output $Line
+    if (-not $Res) { return }
+    $keyItems  = @($Res.Items | Where-Object { $_.Kind -ne 'password' })
+    $passItems = @($Res.Items | Where-Object { $_.Kind -eq 'password' })
+    if ($keyItems.Count) {
+        Write-Output 'Config files with machine keys:'
+        $keyItems | Format-Table File, Detail -AutoSize | Out-String -Width 250 | Write-Output
+    } elseif ($Res.Status -ne 'OUT_OF_SCOPE') {
+        Write-Output 'Config files: no machineKey written into any IIS site or machine-wide web.config.'
+    }
+    if ($Res.Pools.Count) {
+        Write-Output 'Application pools (auto-generated keys):'
+        $Res.Pools | Format-Table Pool, Identity, @{ n = 'Keys found'; e = { $_.KeysFound } }, @{ n = 'Cleared'; e = { $_.Cleared } } -AutoSize | Out-String -Width 250 | Write-Output
+    }
+    if ($passItems.Count) {
+        Write-Output 'Connection strings with passwords (not changed; change each password on the database side and in web.config together):'
+        $passItems | Format-Table File, Detail -AutoSize | Out-String -Width 250 | Write-Output
+    }
+    if ($Res.Backup) { Write-Output "Backups of changed files (old keys, Administrators and SYSTEM only): $($Res.Backup)" }
+}
+
+$exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; BLOCKED = 2; OUT_OF_SCOPE = 3; ERROR = 4; REPORT_ONLY = 6 }
+
+# Apply = true rotates, Apply = false only reports. Not set: ask in an interactive console, report only elsewhere.
+$ask   = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
+$apply = Test-Truthy $env:Apply
+
+try   { $res = Invoke-Rotation -Apply:$apply; $line = Get-ResultLine $res }
+catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
+Show-Result $res $line
+
+if ($ask -and $res -and $res.Status -eq 'REPORT_ONLY') {
+    Write-Output ''
+    $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
+    if ($answer -match '^\s*(y|yes)\s*$') {
+        try   { $res = Invoke-Rotation -Apply; $line = Get-ResultLine $res }
+        catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
+        Write-Output ''
+        Show-Result $res $line
+    } else {
+        Write-Output 'Not rotated.'
+    }
+}
+
+$code = if ($res) { $exitCodes[$res.Status] } else { 4 }
+
+if ($env:ResultUDF -match '^([1-9]|[12][0-9]|30)$') {
+    try {
+        $udf = ($line -replace '^RESULT: ', '') + (' | {0:yyyy-MM-dd HH:mm}' -f (Get-Date))
+        if ($udf.Length -gt 255) { $udf = $udf.Substring(0, 255) }
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+        $key  = $base.CreateSubKey('SOFTWARE\CentraStage')
+        $key.SetValue("Custom$($env:ResultUDF)", $udf, [Microsoft.Win32.RegistryValueKind]::String)
+        $key.Close()
+        Write-Output "Datto RMM UDF $($env:ResultUDF): $udf"
+    } catch {
+        Write-Output "Could not write UDF $($env:ResultUDF): $($_.Exception.Message)"
+    }
+}
+
+# Exit code only when run as a script file, so pasting into a console doesn't close it
+if ($PSCommandPath) { exit $code }
